@@ -1247,7 +1247,7 @@ pub trait OnSourceMapChunk {
         &self,
         chunk: SourceMap::Chunk,
         source: &bun_ast::Source,
-        output: &mut MutableString,
+        output: PrintedOutput<'_>,
         module_info: Option<&analyze_transpiled_module::ModuleInfo>,
     ) -> crate::Result<()>;
 }
@@ -1257,7 +1257,7 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
         &self,
         chunk: SourceMap::Chunk,
         _: &bun_ast::Source,
-        _: &mut MutableString,
+        _: PrintedOutput<'_>,
         _: Option<&analyze_transpiled_module::ModuleInfo>,
     ) -> crate::Result<()> {
         self.set(Some(chunk));
@@ -4623,7 +4623,10 @@ pub(crate) mod __gated_printer {
                 self.print(b" ");
             }
 
-            if IS_BUN_PLATFORM {
+            // Not by `IS_BUN_PLATFORM`: `Bun.Transpiler` prints for Bun too, and its writer is `Utf8`.
+            if self.writer.output_encoding() == OutputEncoding::Latin1 {
+                self.print_reg_exp_literal_latin1(e);
+            } else if IS_BUN_PLATFORM {
                 // Translate any non-ASCII to unicode escape sequences
                 let mut ascii_start: usize = 0;
                 let mut is_ascii = false;
@@ -4661,6 +4664,28 @@ pub(crate) mod __gated_printer {
 
             // Need a space before the next identifier to avoid it turning into flags
             self.prev_reg_exp_end = self.writer.written();
+        }
+
+        /// A `Latin1` writer takes the literal as written: the program reads it back as `RegExp#source`.
+        #[inline(never)] // `print_expr` recurses; out of line, this adds nothing to its frame.
+        fn print_reg_exp_literal_latin1(&mut self, e: &E::RegExp) {
+            let text: &[u8] = &e.value;
+            let mut verbatim_start = 0;
+            if strings::contains_char(e.flags(), b'v') {
+                // oven-sh/WebKit#595: JSC rejects a raw U+0000 in a `v` class set, so it stays `\u0000`.
+                let mut from = 0;
+                while let Some(nul) = strings::index_of_char_pos(text, 0, from) {
+                    from = nul + 1;
+                    let backslashes = text[..nul].iter().rev().take_while(|&&b| b == b'\\');
+                    // An odd run escapes the U+0000. That stays as written: `v` forbids the escape in V8 and JSC alike.
+                    if backslashes.count() % 2 == 0 {
+                        self.writer.print_verbatim_utf8(&text[verbatim_start..nul]);
+                        self.print(&bmp_escape(0)[..]);
+                        verbatim_start = from;
+                    }
+                }
+            }
+            self.writer.print_verbatim_utf8(&text[verbatim_start..]);
         }
 
         /// Whether a number used as a non-computed property name must be printed as a
@@ -7187,6 +7212,11 @@ impl HasDefaultValue for js_ast::ArrayBinding {
 pub trait WriterContext {
     fn write_byte(&mut self, char: u8);
     fn write_all(&mut self, buf: &[u8]);
+    /// For a `Latin1` context: `text` as written. It has no U+2028 or U+2029, which [`Self::slice`] cannot show.
+    fn write_verbatim_utf8(&mut self, text: &[u8]);
+    fn output_encoding(&self) -> OutputEncoding;
+    /// Puts the buffer into its final encoding. Nothing is printed after it.
+    fn resolve_encoding(&mut self);
     fn get_last_byte(&self) -> u8;
     fn get_last_last_byte(&self) -> u8;
     fn reserve_next(&mut self, count: u64);
@@ -7202,6 +7232,11 @@ pub trait WriterTrait {
     fn prev_prev_char(&self) -> u8;
     fn print_byte(&mut self, b: u8);
     fn print_slice(&mut self, s: &[u8]);
+    /// See [`WriterContext::write_verbatim_utf8`].
+    fn print_verbatim_utf8(&mut self, text: &[u8]);
+    fn output_encoding(&self) -> OutputEncoding;
+    /// See [`WriterContext::resolve_encoding`].
+    fn resolve_encoding(&mut self);
     fn reserve(&mut self, count: u64);
     fn slice(&self) -> &[u8];
     fn done(&mut self);
@@ -7224,7 +7259,6 @@ impl<'a, W: WriterTrait + ?Sized> Write for StdWriterAdapter<'a, W> {
     }
 }
 
-#[derive(Default)]
 pub struct Writer<C: WriterContext> {
     pub ctx: C,
 }
@@ -7292,6 +7326,18 @@ impl<C: WriterContext> WriterTrait for Writer<C> {
         self.print_slice(s)
     }
     #[inline]
+    fn print_verbatim_utf8(&mut self, text: &[u8]) {
+        self.ctx.write_verbatim_utf8(text)
+    }
+    #[inline]
+    fn output_encoding(&self) -> OutputEncoding {
+        self.ctx.output_encoding()
+    }
+    #[inline]
+    fn resolve_encoding(&mut self) {
+        self.ctx.resolve_encoding()
+    }
+    #[inline]
     fn reserve(&mut self, count: u64) {
         self.reserve(count)
     }
@@ -7332,6 +7378,18 @@ impl<W: WriterTrait> WriterTrait for &mut W {
         (**self).print_slice(s)
     }
     #[inline]
+    fn print_verbatim_utf8(&mut self, text: &[u8]) {
+        (**self).print_verbatim_utf8(text)
+    }
+    #[inline]
+    fn output_encoding(&self) -> OutputEncoding {
+        (**self).output_encoding()
+    }
+    #[inline]
+    fn resolve_encoding(&mut self) {
+        (**self).resolve_encoding()
+    }
+    #[inline]
     fn reserve(&mut self, count: u64) {
         (**self).reserve(count)
     }
@@ -7353,8 +7411,18 @@ impl<W: WriterTrait> WriterTrait for &mut W {
 // DirectWriter / BufferWriter
 // ───────────────────────────────────────────────────────────────────────────
 
-#[derive(Default)]
+/// How the bytes of a [`BufferWriter`] are read.
+pub type OutputEncoding = strings::EncodingNonAscii;
+
 pub struct BufferWriter {
+    /// A `Latin1` writer has one byte per UTF-16 code unit while it prints, and is `Latin1` or `Utf16` once the print is over.
+    encoding: OutputEncoding,
+    /// `Utf8` or `Latin1`: what [`Self::reset`] returns `encoding` to.
+    initial_encoding: OutputEncoding,
+    /// The code units above U+00FF of a `Latin1` writer, in buffer order. The buffer has a placeholder byte for each.
+    wide_units: Vec<u16>,
+    /// `(offset of its first placeholder, length)` of each run in `wide_units`.
+    wide_runs: Vec<(u32, u32)>,
     pub buffer: MutableString,
     /// Watermark into `buffer.list` set by `done()`. Rust can't keep a
     /// self-borrowing slice in a field, so store the length and
@@ -7379,11 +7447,12 @@ impl BufferWriter {
     }
 
     pub fn init() -> BufferWriter {
-        BufferWriter {
-            buffer: MutableString::init_empty(),
-            written_len: 0,
-            append_newline: false,
-        }
+        Self::with_capacity_and_encoding(0, OutputEncoding::Utf8)
+    }
+
+    /// A writer whose text JSC takes as it is: Latin-1, or UTF-16 once the module has a code unit above U+00FF.
+    pub(crate) fn init_latin1() -> BufferWriter {
+        Self::with_capacity_and_encoding(0, OutputEncoding::Latin1)
     }
 
     /// Like [`init`], but pre-sizes the output buffer. The transpiled output is
@@ -7392,11 +7461,24 @@ impl BufferWriter {
     /// otherwise do as the printer appends token-by-token. (`MutableString::init`
     /// is a no-op when `capacity == 0`.)
     pub(crate) fn with_capacity(capacity: usize) -> BufferWriter {
+        Self::with_capacity_and_encoding(capacity, OutputEncoding::Utf8)
+    }
+
+    fn with_capacity_and_encoding(capacity: usize, encoding: OutputEncoding) -> BufferWriter {
         BufferWriter {
+            encoding,
+            initial_encoding: encoding,
+            wide_units: Vec::new(),
+            wide_runs: Vec::new(),
             buffer: MutableString::init(capacity).unwrap_or_else(|_| MutableString::init_empty()),
             written_len: 0,
             append_newline: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn output_encoding(&self) -> OutputEncoding {
+        self.encoding
     }
 
     #[inline]
@@ -7407,6 +7489,52 @@ impl BufferWriter {
     #[inline]
     pub(crate) fn write_all(&mut self, bytes: &[u8]) {
         self.buffer.list.extend_from_slice(bytes);
+    }
+
+    #[inline(never)]
+    pub(crate) fn write_verbatim_utf8(&mut self, text: &[u8]) {
+        debug_assert!(self.encoding == OutputEncoding::Latin1);
+        let mut ascii_start = 0usize;
+        let iter = CodepointIterator::init(text);
+        let mut cursor = strings::Cursor::default();
+        while iter.next(&mut cursor) {
+            let c = cursor.c as u32;
+            if c < 0x80 {
+                continue;
+            }
+            let start = cursor.i as usize;
+            if start > ascii_start {
+                self.buffer
+                    .list
+                    .extend_from_slice(&text[ascii_start..start]);
+            }
+            ascii_start = start + cursor.width as usize;
+            if c <= 0xFF {
+                self.buffer.list.push(c as u8);
+            } else if c <= 0xFFFF {
+                // The source map counts lines from the buffer, where this is a placeholder.
+                debug_assert!(c != 0x2028 && c != 0x2029);
+                self.push_wide_unit(c as u16);
+            } else {
+                let [lead, trail] = strings::encode_surrogate_pair(c);
+                self.push_wide_unit(lead);
+                self.push_wide_unit(trail);
+            }
+        }
+        if text.len() > ascii_start {
+            self.buffer.list.extend_from_slice(&text[ascii_start..]);
+        }
+    }
+
+    /// `unit` is above U+00FF. Its placeholder reads as a letter to [`Self::get_last_byte`].
+    fn push_wide_unit(&mut self, unit: u16) {
+        let offset = self.buffer.list.len() as u32;
+        match self.wide_runs.last_mut() {
+            Some((start, len)) if *start + *len == offset => *len += 1,
+            _ => self.wide_runs.push((offset, 1)),
+        }
+        self.wide_units.push(unit);
+        self.buffer.list.push(0xFF);
     }
 
     #[inline]
@@ -7438,6 +7566,9 @@ impl BufferWriter {
     pub fn reset(&mut self) {
         self.buffer.reset();
         self.written_len = 0;
+        self.encoding = self.initial_encoding;
+        self.wide_units.clear();
+        self.wide_runs.clear();
     }
 
     pub fn written_without_trailing_zero(&self) -> &[u8] {
@@ -7448,10 +7579,73 @@ impl BufferWriter {
         written
     }
 
+    /// Puts the buffer into its final encoding. Only [`Self::append_ascii`] adds to it afterwards.
+    #[inline]
+    pub(crate) fn resolve_encoding(&mut self) {
+        if !self.wide_runs.is_empty() {
+            self.widen_to_utf16();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn widen_to_utf16(&mut self) {
+        debug_assert!(self.encoding == OutputEncoding::Latin1);
+        let list = &mut self.buffer.list;
+        let len = list.len();
+        list.resize(2 * len, 0);
+        // Backwards: the write of unit `i` to bytes `2i` and `2i + 1` only covers bytes already read.
+        for i in (0..len).rev() {
+            let unit = u16::from(list[i]);
+            list[2 * i..2 * i + 2].copy_from_slice(&unit.to_ne_bytes());
+        }
+        let mut units = self.wide_units.iter();
+        for &(start, run_len) in &self.wide_runs {
+            for (i, &unit) in (start as usize..).zip(units.by_ref().take(run_len as usize)) {
+                list[2 * i..2 * i + 2].copy_from_slice(&unit.to_ne_bytes());
+            }
+        }
+        self.encoding = OutputEncoding::Utf16;
+        self.wide_units.clear();
+        self.wide_runs.clear();
+    }
+
+    /// Appends `bytes` in the buffer's width, one code unit per byte.
+    pub(crate) fn append_ascii(&mut self, bytes: &[u8]) {
+        let list = &mut self.buffer.list;
+        if self.encoding != OutputEncoding::Utf16 {
+            list.extend_from_slice(bytes);
+            return;
+        }
+        list.reserve(2 * bytes.len());
+        for &byte in bytes {
+            list.extend_from_slice(&u16::from(byte).to_ne_bytes());
+        }
+    }
+
+    /// [`Self::append_ascii`] of what `fill` writes into `capacity` bytes. `fill` returns how many it wrote.
+    pub(crate) fn append_ascii_with(
+        &mut self,
+        capacity: usize,
+        fill: impl FnOnce(&mut [u8]) -> usize,
+    ) {
+        if self.encoding == OutputEncoding::Utf16 {
+            let mut bytes = vec![0u8; capacity];
+            let wrote = fill(&mut bytes);
+            return self.append_ascii(&bytes[..wrote]);
+        }
+        let list = &mut self.buffer.list;
+        let len = list.len();
+        list.resize(len + capacity, 0);
+        let wrote = fill(&mut list[len..]);
+        list.truncate(len + wrote);
+    }
+
     pub(crate) fn done(&mut self) {
+        self.resolve_encoding();
         if self.append_newline {
             self.append_newline = false;
-            self.buffer.list.push(b'\n');
+            self.append_ascii(b"\n");
         }
         self.written_len = self.buffer.list.len();
     }
@@ -7465,6 +7659,18 @@ impl WriterContext for BufferWriter {
     #[inline]
     fn write_all(&mut self, buf: &[u8]) {
         self.write_all(buf)
+    }
+    #[inline]
+    fn write_verbatim_utf8(&mut self, text: &[u8]) {
+        self.write_verbatim_utf8(text)
+    }
+    #[inline]
+    fn output_encoding(&self) -> OutputEncoding {
+        self.output_encoding()
+    }
+    #[inline]
+    fn resolve_encoding(&mut self) {
+        self.resolve_encoding()
     }
     #[inline]
     fn get_last_byte(&self) -> u8 {
@@ -7492,7 +7698,114 @@ impl WriterContext for BufferWriter {
     }
 }
 
+/// What a [`SourceMapHandler`] is given of the printed code, once its width is final.
+pub struct PrintedOutput<'a>(&'a mut BufferWriter);
+
+impl PrintedOutput<'_> {
+    /// `None` for a UTF-8 writer, which its owner reads.
+    pub fn printed(&self) -> Option<Printed<'_>> {
+        let writer = &*self.0;
+        debug_assert!(writer.wide_runs.is_empty());
+        (writer.encoding != OutputEncoding::Utf8).then(|| Printed {
+            bytes: writer.get_written(),
+            is_utf16: writer.encoding == OutputEncoding::Utf16,
+        })
+    }
+
+    /// Appends `bytes` after the code in its width, one code unit per byte.
+    pub fn append_ascii(&mut self, bytes: &[u8]) {
+        self.0.append_ascii(bytes);
+    }
+
+    /// [`Self::append_ascii`] of what `fill` writes into `capacity` bytes. `fill` returns how many it wrote.
+    pub fn append_ascii_with(&mut self, capacity: usize, fill: impl FnOnce(&mut [u8]) -> usize) {
+        self.0.append_ascii_with(capacity, fill);
+    }
+}
+
 pub type BufferPrinter = Writer<BufferWriter>;
+
+/// The printer of an in-process module load. Its buffer is only read through [`Self::printed`], which names its width.
+pub struct RuntimePrinter {
+    inner: BufferPrinter,
+}
+
+impl RuntimePrinter {
+    pub fn new() -> Self {
+        Self {
+            inner: BufferPrinter::init(BufferWriter::init_latin1()),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.inner.ctx.reset();
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner.ctx.buffer.list.capacity()
+    }
+
+    /// What the last print wrote, in its final width once that print has returned.
+    pub fn printed(&self) -> Printed<'_> {
+        let writer = &self.inner.ctx;
+        debug_assert!(writer.wide_runs.is_empty());
+        Printed {
+            bytes: writer.get_written(),
+            is_utf16: writer.encoding == OutputEncoding::Utf16,
+        }
+    }
+}
+
+/// Printed code in the width JSC takes it in: Latin-1, or UTF-16 in native byte order at any alignment.
+#[derive(Clone, Copy)]
+pub struct Printed<'a> {
+    bytes: &'a [u8],
+    is_utf16: bool,
+}
+
+impl<'a> Printed<'a> {
+    /// `string` is Latin-1 or UTF-16, as the code of a transpiler cache entry is.
+    pub fn of_string(string: &'a bun_core::String) -> Self {
+        debug_assert!(!string.is_utf8());
+        Self {
+            bytes: string.byte_slice(),
+            is_utf16: string.is_utf16(),
+        }
+    }
+
+    pub fn is_utf16(self) -> bool {
+        self.is_utf16
+    }
+
+    pub fn byte_slice(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub fn to_string(self) -> bun_core::String {
+        if self.is_utf16 {
+            bun_core::String::clone_utf16_bytes(self.bytes)
+        } else {
+            bun_core::String::clone_latin1(self.bytes)
+        }
+    }
+}
+
+/// A UTF-8 [`BufferPrinter`] or a [`RuntimePrinter`], as [`print_ast_into`] takes it. Nothing reads through it.
+pub struct AstWriter<'w>(&'w mut BufferPrinter);
+
+impl<'w> From<&'w mut BufferPrinter> for AstWriter<'w> {
+    #[inline]
+    fn from(printer: &'w mut BufferPrinter) -> Self {
+        Self(printer)
+    }
+}
+
+impl<'w> From<&'w mut RuntimePrinter> for AstWriter<'w> {
+    #[inline]
+    fn from(printer: &'w mut RuntimePrinter) -> Self {
+        Self(&mut printer.inner)
+    }
+}
 
 // ───────────────────────────────────────────────────────────────────────────
 // Format / GenerateSourceMap
@@ -7705,12 +8018,13 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
 
     let mut opts = opts;
     opts.has_deferred_requires = tree.has_deferred_requires;
-    let source_map_builder = get_source_map_builder::<ASCII_ONLY>(
+    let mut source_map_builder = get_source_map_builder::<ASCII_ONLY>(
         GenerateSourceMap::lazy_if(GENERATE_SOURCE_MAP),
         &mut opts,
         source,
         tree.approximate_newline_count,
     );
+    source_map_builder.output_encoding = writer.output_encoding();
     let mut printer = PrinterType::<ASCII_ONLY, GENERATE_SOURCE_MAP>::init(
         writer,
         bump,
@@ -7777,14 +8091,15 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
 
     if GENERATE_SOURCE_MAP {
         if let Some(handler) = &printer.options.source_map_handler {
-            // WriterTrait exposes the written buffer via `slice()`.
+            // Before `resolve_encoding`: the builder reads a `Latin1` buffer as one code unit per byte, which widening ends.
             let chunk = printer
                 .source_map_builder
                 .generate_chunk(printer.writer.slice());
+            printer.writer.resolve_encoding();
             handler.on_source_map_chunk(
                 chunk,
                 source,
-                &mut printer.writer.ctx.buffer,
+                PrintedOutput(&mut printer.writer.ctx),
                 printer.module_info.as_deref(),
             )?;
         }
@@ -7793,6 +8108,20 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
     printer.writer.done();
 
     Ok(printer.writer.slice().len())
+}
+
+/// [`print_ast`], the same instantiation, for a caller that serves both kinds of printer.
+#[inline]
+pub fn print_ast_into<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
+    writer: AstWriter<'_>,
+    bump: &'a bun_alloc::Arena,
+    tree: &'a Ast,
+    symbols: js_ast::symbol::Map,
+    source: &'a bun_ast::Source<'a>,
+    opts: Options<'a>,
+) -> crate::Result<usize> {
+    let AstWriter(printer) = writer;
+    print_ast::<ASCII_ONLY, GENERATE_SOURCE_MAP>(printer, bump, tree, symbols, source, opts)
 }
 
 pub fn print_json<W: WriterTrait>(
@@ -7933,6 +8262,8 @@ pub(crate) fn print_with_writer_and_platform<
         Printer<'a, W, /*ASCII_ONLY=*/ B, B, false, G>;
     let module_type = opts.module_type;
     let mut opts = opts;
+    // The chunk is generated after `done()`, which a `Latin1` writer may widen in.
+    debug_assert!(writer.output_encoding() == OutputEncoding::Utf8);
     let source_map_builder = get_source_map_builder::<IS_BUN_PLATFORM>(
         GenerateSourceMap::eager_if(GENERATE_SOURCE_MAPS),
         &mut opts,
